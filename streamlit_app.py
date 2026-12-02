@@ -3,12 +3,20 @@ import streamlit as st
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-# Must be "username/repo-name" (NOT a full https:// URL)
-RAW_MODEL_ID = "TahiraAbbas/qwen2.5-0.5b-customer-support-assistant"
-MODEL_ID = RAW_MODEL_ID.replace("https://huggingface.co/", "").strip().strip("/")
+MODEL_ID = "TahiraAbbas/qwen2.5-0.5b-customer-support-assistant"
 
-# Optional: reads HF_TOKEN from Streamlit Secrets if your model repo is private
-HF_TOKEN = st.secrets.get("HF_TOKEN", os.getenv("HF_TOKEN", None))
+
+def get_hf_token() -> str | None:
+    token = os.getenv("HF_TOKEN")
+    if not token:
+        try:
+            token = st.secrets.get("HF_TOKEN")
+        except Exception:
+            token = None
+    return token.strip() if isinstance(token, str) and token.strip() else None
+
+
+HF_TOKEN = get_hf_token()
 
 st.set_page_config(
     page_title="Customer Support AI Assistant",
@@ -22,22 +30,30 @@ st.caption(f"Powered by fine-tuned decoder-only model: `{MODEL_ID}`")
 
 @st.cache_resource(show_spinner="Loading fine-tuned model from Hugging Face Hub...")
 def load_model_and_tokenizer(model_id: str, token: str | None):
-    tokenizer = AutoTokenizer.from_pretrained(model_id, token=token)
+    kwargs = {"token": token} if token else {}
+    tokenizer = AutoTokenizer.from_pretrained(model_id, **kwargs)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
-        token=token,
         dtype=torch.float32,
         low_cpu_mem_usage=True,
+        **kwargs,
     )
     model.eval()
     return tokenizer, model
 
 
-def generate_reply(instruction: str, max_new_tokens: int, temperature: float) -> str:
+try:
     tokenizer, model = load_model_and_tokenizer(MODEL_ID, HF_TOKEN)
+except Exception as e:
+    st.error(f"Could not load `{MODEL_ID}` from Hugging Face Hub.")
+    st.code(f"{type(e).__name__}: {e}")
+    st.stop()
+
+
+def generate_reply(instruction: str, max_new_tokens: int, temperature: float) -> str:
     prompt = f"### Instruction:\n{instruction.strip()}\n\n### Response:\n"
     inputs = tokenizer(prompt, return_tensors="pt")
 
