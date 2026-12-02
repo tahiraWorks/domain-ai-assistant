@@ -1,21 +1,11 @@
 import os
+import ctranslate2
 import streamlit as st
-from huggingface_hub import InferenceClient
+from huggingface_hub import snapshot_download
+from transformers import AutoTokenizer
 
 MODEL_ID = "TahiraAbbas/qwen2.5-0.5b-customer-support-assistant"
-
-
-def get_hf_token() -> str | None:
-    token = os.getenv("HF_TOKEN")
-    if not token:
-        try:
-            token = st.secrets.get("HF_TOKEN")
-        except Exception:
-            token = None
-    return token.strip() if isinstance(token, str) and token.strip() else None
-
-
-HF_TOKEN = get_hf_token()
+CT2_DIR = "/tmp/qwen_ct2_int8"
 
 st.set_page_config(
     page_title="Customer Support AI Assistant",
@@ -27,25 +17,40 @@ st.title("💬 Domain AI Customer Support Assistant")
 st.caption(f"Powered by fine-tuned decoder-only model: `{MODEL_ID}`")
 
 
-@st.cache_resource
-def get_client(token: str | None) -> InferenceClient:
-    return InferenceClient(model=MODEL_ID, token=token)
+@st.cache_resource(show_spinner="Preparing fine-tuned model...")
+def load_generator(model_id: str):
+    local_hf_dir = snapshot_download(repo_id=model_id)
+    tokenizer = AutoTokenizer.from_pretrained(local_hf_dir)
+
+    if not os.path.exists(os.path.join(CT2_DIR, "model.bin")):
+        converter = ctranslate2.converters.TransformersConverter(local_hf_dir)
+        converter.convert(CT2_DIR, quantization="int8", force=True)
+
+    generator = ctranslate2.Generator(CT2_DIR, device="cpu")
+    return tokenizer, generator
 
 
-client = get_client(HF_TOKEN)
+try:
+    tokenizer, generator = load_generator(MODEL_ID)
+except Exception as e:
+    st.error(f"Model initialization error: `{type(e).__name__}: {e}`")
+    st.stop()
 
 
 def generate_reply(instruction: str, max_new_tokens: int, temperature: float) -> str:
     prompt = f"### Instruction:\n{instruction.strip()}\n\n### Response:\n"
-    response_text = client.text_generation(
-        prompt,
-        max_new_tokens=max_new_tokens,
-        temperature=temperature,
-        top_p=0.9,
-        do_sample=True,
-        return_full_text=False,
+    tokens = tokenizer.convert_ids_to_tokens(tokenizer.encode(prompt))
+
+    results = generator.generate_batch(
+        [tokens],
+        max_length=max_new_tokens,
+        sampling_temperature=temperature,
+        sampling_topp=0.9,
+        sampling_topk=40,
+        include_prompt_in_result=False,
     )
-    return response_text.strip()
+    output_ids = tokenizer.convert_tokens_to_ids(results[0].sequences[0])
+    return tokenizer.decode(output_ids, skip_special_tokens=True).strip()
 
 
 with st.sidebar:
@@ -88,13 +93,7 @@ if user_prompt:
 
     with st.chat_message("assistant"):
         with st.spinner("Generating response..."):
-            try:
-                response = generate_reply(user_prompt, max_tokens, temp)
-            except Exception as e:
-                response = (
-                    f"⚠️ Inference error: `{type(e).__name__}: {e}`\n\n"
-                    "Make sure your `HF_TOKEN` is added in **Manage app → Settings → Secrets** (`HF_TOKEN = \"hf_...\"`)."
-                )
+            response = generate_reply(user_prompt, max_tokens, temp)
         st.markdown(response)
 
     st.session_state.messages.append({"role": "assistant", "content": response})
