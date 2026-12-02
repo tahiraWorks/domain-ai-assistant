@@ -31,9 +31,29 @@ def load_model(model_id: str):
     weights = {}
     with safe_open(weights_path, framework="np", device="cpu") as f:
         for key in f.keys():
-            weights[key] = f.get_tensor(key)
+            tensor_slice = f.get_slice(key)
+            if tensor_slice.get_dtype() == "BF16":
+                shape = tensor_slice.get_shape()
+                # Read raw uint16 bytes via safetensors header offset and convert BF16 -> FP16
+                raw_u16 = np.frombuffer(
+                    f.get_tensor(key) if False else _read_bf16_bytes(weights_path, key),
+                    dtype=np.uint16,
+                ).reshape(shape)
+                f32 = (raw_u16.astype(np.uint32) << 16).view(np.float32)
+                weights[key] = f32.astype(np.float16)
+            else:
+                weights[key] = f.get_tensor(key).astype(np.float16)
 
     return cfg, tokenizer, weights
+
+
+def _read_bf16_bytes(path: str, tensor_name: str) -> bytes:
+    with open(path, "rb") as fp:
+        header_len = int.from_bytes(fp.read(8), "little")
+        header = json.loads(fp.read(header_len).decode("utf-8"))
+        start, end = header[tensor_name]["data_offsets"]
+        fp.seek(8 + header_len + start)
+        return fp.read(end - start)
 
 
 try:
@@ -150,3 +170,63 @@ def generate_reply(instruction: str, max_new_tokens: int, temperature: float) ->
         probs /= np.sum(probs)
 
         sorted_idx = np.argsort(probs)[::-1]
+        cum_probs = np.cumsum(probs[sorted_idx])
+        cutoff = int(np.searchsorted(cum_probs, 0.9)) + 1
+        top_idx = sorted_idx[:cutoff]
+        top_probs = probs[top_idx]
+        top_probs /= np.sum(top_probs)
+
+        next_id = int(np.random.choice(top_idx, p=top_probs))
+        if next_id in eos_set:
+            break
+        generated.append(next_id)
+        logits = forward_tokens([next_id], cur_pos)
+        cur_pos += 1
+
+    return tokenizer.decode(generated, skip_special_tokens=True).strip()
+
+
+with st.sidebar:
+    st.header("Generation Settings")
+    max_tokens = st.slider("Max New Tokens", min_value=30, max_value=160, value=80, step=10)
+    temp = st.slider("Temperature", min_value=0.1, max_value=1.0, value=0.7, step=0.1)
+
+    st.divider()
+    st.subheader("Sample Queries")
+    sample_queries = [
+        "I was charged twice for my subscription. How do I get a refund?",
+        "How can I cancel my order before it ships?",
+        "I forgot my password and cannot log into my account.",
+        "Where can I track my delivery status?",
+    ]
+    for q in sample_queries:
+        if st.button(q, use_container_width=True):
+            st.session_state["prefill_prompt"] = q
+
+if "messages" not in st.session_state:
+    st.session_state.messages = [
+        {
+            "role": "assistant",
+            "content": "Hello! I am your Customer Support AI Assistant. How can I help you today?",
+        }
+    ]
+
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+
+user_prompt = st.chat_input("Ask a customer support question...")
+if "prefill_prompt" in st.session_state:
+    user_prompt = st.session_state.pop("prefill_prompt")
+
+if user_prompt:
+    st.session_state.messages.append({"role": "user", "content": user_prompt})
+    with st.chat_message("user"):
+        st.markdown(user_prompt)
+
+    with st.chat_message("assistant"):
+        with st.spinner("Generating response..."):
+            response = generate_reply(user_prompt, max_tokens, temp)
+        st.markdown(response)
+
+    st.session_state.messages.append({"role": "assistant", "content": response})
